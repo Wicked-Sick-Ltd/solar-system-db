@@ -26,6 +26,8 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -538,3 +540,75 @@ def test_same_subject_stall_does_not_exhaust_executor_for_peer_requests(tmp_path
             w.join(timeout=5)
         _stop_server(server, thread)
         small_pool.shutdown(wait=True)
+
+
+def test_cancelled_handle_keeps_subject_reservation_until_worker_finishes(tmp_path):
+    """Cancelling handle() mid-bump must keep the async reservation so replacement calls cannot saturate the executor."""
+    case = RejectCase(
+        name="cancelled_handle",
+        tier=ANONYMOUS,
+        limits={
+            "anon_per_minute": 1000,
+            "anon_per_day": 1000,
+            "invalid_per_minute": 1000,
+            "free_per_minute": 1000,
+            "free_per_day": 1000,
+            "institution_per_minute": 1000,
+            "institution_per_day": 1000,
+        },
+        key=None,
+        peer=(ATTACKER, 50000),
+        headers={},
+        identity=ATTACKER,
+        prefixes=_prefixes("anon", ATTACKER),
+    )
+    gate = _gate(tmp_path, case)
+    entered = threading.Event()
+    release = threading.Event()
+    armed = _arm_hold(gate.store, case.prefixes, entered, release)
+    armed["on"] = True
+
+    def _make_request(ip: str) -> Request:
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/v1/stats",
+            "headers": [(b"cf-connecting-ip", ip.encode())],
+            "client": ("127.0.0.1", 50000),
+        }
+        return Request(scope)
+
+    async def _call_next(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    async def _scenario() -> None:
+        loop = asyncio.get_running_loop()
+        small_pool = ThreadPoolExecutor(max_workers=2)
+        loop.set_default_executor(small_pool)
+        replacements: list[asyncio.Task] = []
+        try:
+            first = asyncio.create_task(gate.handle(_make_request(ATTACKER), _call_next))
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            # Spawn 6 replacement requests for the same subject while the first worker is still stalled.
+            for _ in range(6):
+                replacements.append(asyncio.create_task(gate.handle(_make_request(ATTACKER), _call_next)))
+            await asyncio.sleep(0.05)
+
+            # Peer request must still have a free worker thread and finish promptly.
+            peer_resp = await asyncio.wait_for(
+                gate.handle(_make_request(VICTIM), _call_next),
+                timeout=0.5,
+            )
+            assert peer_resp.status_code == 200
+        finally:
+            release.set()
+            for task in replacements:
+                task.cancel()
+            await asyncio.gather(*replacements, return_exceptions=True)
+            small_pool.shutdown(wait=True)
+
+    asyncio.run(_scenario())

@@ -33,8 +33,8 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -369,22 +369,37 @@ class FairUseGate:
             weakref.WeakKeyDictionary()
         )
 
-    @asynccontextmanager
-    async def _lock_subject_async(self, queue_key: str) -> AsyncIterator[None]:
+    async def _run_serialized(self, subject: str, fn: Callable[[], Decision]) -> Decision:
         loop = asyncio.get_running_loop()
         locks = self._async_subject_locks.setdefault(loop, {})
-        entry = locks.get(queue_key)
+        entry = locks.get(subject)
         if entry is None:
             entry = [asyncio.Lock(), 0]
-            locks[queue_key] = entry
+            locks[subject] = entry
         entry[1] += 1
-        try:
-            async with entry[0]:
-                yield
-        finally:
+        acquired = False
+        worker_future: asyncio.Future[Decision] | None = None
+
+        def _release(_fut: asyncio.Future[Decision] | None = None) -> None:
+            entry[0].release()
             entry[1] -= 1
             if entry[1] == 0:
-                locks.pop(queue_key, None)
+                locks.pop(subject, None)
+
+        try:
+            await entry[0].acquire()
+            acquired = True
+            worker_future = loop.run_in_executor(None, fn)
+            worker_future.add_done_callback(_release)
+            return await asyncio.shield(worker_future)
+        except BaseException:
+            if not acquired:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    locks.pop(subject, None)
+            elif worker_future is None:
+                _release()
+            raise
 
     @contextmanager
     def _lock_subject(self, subject: str) -> Iterator[None]:
@@ -585,8 +600,10 @@ class FairUseGate:
             tier, subject, identity, invalid = ANONYMOUS, "ip:" + client_address(peer, request.headers, self.trusted), client_address(peer, request.headers, self.trusted), False
         else:
             tier, subject, identity, invalid, _ = await asyncio.to_thread(self._resolve_subject, peer, request.headers)
-        async with self._lock_subject_async(subject):
-            decision = await asyncio.to_thread(self._consume_quota, tier, subject, identity, invalid)
+        decision = await self._run_serialized(
+            subject,
+            lambda: self._consume_quota(tier, subject, identity, invalid),
+        )
         if not decision.allowed:
             return self.deny(decision)
         response = await call_next(request)
