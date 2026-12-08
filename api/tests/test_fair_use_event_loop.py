@@ -470,8 +470,9 @@ def test_concurrent_boundary_requests_do_not_consume_quota_for_rejected_call(tmp
     assert all(count == 1 for count in rows.values()), rows
 
 
-def test_same_subject_stall_does_not_exhaust_executor_for_peer_requests(tmp_path):
-    """Same-subject waiters must queue asynchronously without starving peer or loopback requests."""
+@pytest.mark.parametrize("rotating_invalid_tokens", [False, True], ids=("anonymous", "rotating_invalid_tokens"))
+def test_same_subject_stall_does_not_exhaust_executor_for_peer_requests(tmp_path, rotating_invalid_tokens: bool):
+    """Same-subject waiters (including rotating invalid tokens) must queue asynchronously without starving peers."""
     case = RejectCase(
         name="executor_saturation",
         tier=ANONYMOUS,
@@ -488,7 +489,7 @@ def test_same_subject_stall_does_not_exhaust_executor_for_peer_requests(tmp_path
         peer=(ATTACKER, 50000),
         headers={},
         identity=ATTACKER,
-        prefixes=_prefixes("anon", ATTACKER),
+        prefixes=_prefixes("invalid" if rotating_invalid_tokens else "anon", ATTACKER),
     )
     gate = _gate(tmp_path, case)
     entered = threading.Event()
@@ -504,22 +505,24 @@ def test_same_subject_stall_does_not_exhaust_executor_for_peer_requests(tmp_path
         asyncio.get_running_loop().set_default_executor(small_pool)
 
     server, thread, port = _start_server(app)
-    attacker_headers = _forwarded(ATTACKER)
     workers: list[threading.Thread] = []
 
-    def send_attacker():
+    def send_attacker(idx: int):
+        headers = _forwarded(ATTACKER)
+        if rotating_invalid_tokens:
+            headers["X-PU-Api-Key"] = f"pu_invalid_rotating_{idx}"
         with httpx.Client(timeout=5) as client:
-            client.get(f"http://127.0.0.1:{port}/api/v1/stats", headers=attacker_headers)
+            client.get(f"http://127.0.0.1:{port}/api/v1/stats", headers=headers)
 
     try:
-        first = threading.Thread(target=send_attacker)
+        first = threading.Thread(target=send_attacker, args=(0,))
         first.start()
         workers.append(first)
         assert entered.wait(timeout=2), "first attacker request did not stall in bump"
 
         # Flood 6 more concurrent requests from the same subject — more than max_workers=2.
-        for _ in range(6):
-            w = threading.Thread(target=send_attacker)
+        for idx in range(1, 7):
+            w = threading.Thread(target=send_attacker, args=(idx,))
             w.start()
             workers.append(w)
         time.sleep(0.1)

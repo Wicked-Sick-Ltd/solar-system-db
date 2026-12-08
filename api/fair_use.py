@@ -474,8 +474,9 @@ class FairUseGate:
             return None
         return raw.strip()[:256]
 
-    def evaluate(self, peer_host: str | None, headers: Mapping[str, str]) -> Decision:
-        now = int(self._clock())
+    def _resolve_subject(
+        self, peer_host: str | None, headers: Mapping[str, str]
+    ) -> tuple[str, str, str, bool, bool]:
         presented = self.presented_key(headers)
         identity = client_address(peer_host, headers, self.trusted)
         tier = ANONYMOUS
@@ -490,9 +491,11 @@ class FairUseGate:
             else:
                 invalid = True
 
-        if tier == ANONYMOUS and presented is None and direct_loopback(peer_host, headers):
-            return Decision(tier=ANONYMOUS, allowed=True)
+        exempt_loopback = tier == ANONYMOUS and presented is None and direct_loopback(peer_host, headers)
+        return tier, subject, identity, invalid, exempt_loopback
 
+    def _consume_quota(self, tier: str, subject: str, identity: str, invalid: bool) -> Decision:
+        now = int(self._clock())
         per_minute, per_day = self.limits[tier]
         minute_expires = (now // 60 + 1) * 60
         day_index = now // 86400
@@ -523,6 +526,12 @@ class FairUseGate:
             if day_count > per_day:
                 return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
             return Decision(tier=tier, allowed=True)
+
+    def evaluate(self, peer_host: str | None, headers: Mapping[str, str]) -> Decision:
+        tier, subject, identity, invalid, exempt_loopback = self._resolve_subject(peer_host, headers)
+        if exempt_loopback:
+            return Decision(tier=ANONYMOUS, allowed=True)
+        return self._consume_quota(tier, subject, identity, invalid)
 
     def headers_for(self, decision: Decision) -> dict[str, str]:
         headers = {
@@ -572,12 +581,12 @@ class FairUseGate:
             response = await call_next(request)
             response.headers[TIER_HEADER] = ANONYMOUS
             return response
-        if presented is not None:
-            queue_key = "key:" + hash_key(presented, self.pepper)
+        if presented is None:
+            tier, subject, identity, invalid = ANONYMOUS, "ip:" + client_address(peer, request.headers, self.trusted), client_address(peer, request.headers, self.trusted), False
         else:
-            queue_key = "ip:" + client_address(peer, request.headers, self.trusted)
-        async with self._lock_subject_async(queue_key):
-            decision = await asyncio.to_thread(self.evaluate, peer, request.headers)
+            tier, subject, identity, invalid, _ = await asyncio.to_thread(self._resolve_subject, peer, request.headers)
+        async with self._lock_subject_async(subject):
+            decision = await asyncio.to_thread(self._consume_quota, tier, subject, identity, invalid)
         if not decision.allowed:
             return self.deny(decision)
         response = await call_next(request)
