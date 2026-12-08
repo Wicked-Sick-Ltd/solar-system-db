@@ -22,6 +22,7 @@ preflight and is not counted.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hmac
 import ipaddress
 import json
@@ -288,6 +289,14 @@ class KeyStore:
             return None
         return str(row[0]), str(row[1]), row[2]
 
+    def current(self, bucket: str, now: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT count FROM usage_buckets WHERE bucket = ? AND expires_at > ?",
+                (bucket, now),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def bump(self, bucket: str, expires_at: int, now: int) -> int:
         with self._lock:
             row = self._conn.execute(
@@ -441,20 +450,31 @@ class FairUseGate:
         if tier == ANONYMOUS and presented is None and direct_loopback(peer_host, headers):
             return Decision(tier=ANONYMOUS, allowed=True)
 
-        if invalid:
-            expires = (now // 60 + 1) * 60
-            count = self.store.bump(f"invalid:{identity}:{now // 60}", expires, now)
-            if count > self.invalid_per_minute:
-                return Decision(tier=ANONYMOUS, allowed=False, retry_after=max(1, expires - now))
-
         per_minute, per_day = self.limits[tier]
         minute_expires = (now // 60 + 1) * 60
         day_index = now // 86400
         day_expires = (day_index + 1) * 86400
-        minute_count = self.store.bump(f"m:{subject}:{now // 60}", minute_expires, now)
+        invalid_bucket = f"invalid:{identity}:{now // 60}"
+        minute_bucket = f"m:{subject}:{now // 60}"
+        day_bucket = f"d:{subject}:{day_index}"
+
+        # Reject already-exhausted buckets on a read before any SQLite write/commit.
+        if invalid and self.store.current(invalid_bucket, now) >= self.invalid_per_minute:
+            return Decision(tier=ANONYMOUS, allowed=False, retry_after=max(1, minute_expires - now))
+        if self.store.current(minute_bucket, now) >= per_minute:
+            return Decision(tier=tier, allowed=False, retry_after=max(1, minute_expires - now))
+        if self.store.current(day_bucket, now) >= per_day:
+            return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
+
+        if invalid:
+            count = self.store.bump(invalid_bucket, minute_expires, now)
+            if count > self.invalid_per_minute:
+                return Decision(tier=ANONYMOUS, allowed=False, retry_after=max(1, minute_expires - now))
+
+        minute_count = self.store.bump(minute_bucket, minute_expires, now)
         if minute_count > per_minute:
             return Decision(tier=tier, allowed=False, retry_after=max(1, minute_expires - now))
-        day_count = self.store.bump(f"d:{subject}:{day_index}", day_expires, now)
+        day_count = self.store.bump(day_bucket, day_expires, now)
         if day_count > per_day:
             return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
         return Decision(tier=tier, allowed=True)
@@ -502,7 +522,7 @@ class FairUseGate:
         if request.method == "OPTIONS":
             return self.preflight()
         peer = request.client.host if request.client else None
-        decision = self.evaluate(peer, request.headers)
+        decision = await asyncio.to_thread(self.evaluate, peer, request.headers)
         if not decision.allowed:
             return self.deny(decision)
         response = await call_next(request)
