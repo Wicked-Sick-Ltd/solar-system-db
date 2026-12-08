@@ -32,8 +32,9 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+import weakref
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -364,6 +365,26 @@ class FairUseGate:
         self._clock = clock
         self._subject_guard = threading.Lock()
         self._subject_locks: dict[str, list] = {}
+        self._async_subject_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, list]] = (
+            weakref.WeakKeyDictionary()
+        )
+
+    @asynccontextmanager
+    async def _lock_subject_async(self, queue_key: str) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        locks = self._async_subject_locks.setdefault(loop, {})
+        entry = locks.get(queue_key)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            locks[queue_key] = entry
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                locks.pop(queue_key, None)
 
     @contextmanager
     def _lock_subject(self, subject: str) -> Iterator[None]:
@@ -546,7 +567,17 @@ class FairUseGate:
         if request.method == "OPTIONS":
             return self.preflight()
         peer = request.client.host if request.client else None
-        decision = await asyncio.to_thread(self.evaluate, peer, request.headers)
+        presented = self.presented_key(request.headers)
+        if presented is None and direct_loopback(peer, request.headers):
+            response = await call_next(request)
+            response.headers[TIER_HEADER] = ANONYMOUS
+            return response
+        if presented is not None:
+            queue_key = "key:" + hash_key(presented, self.pepper)
+        else:
+            queue_key = "ip:" + client_address(peer, request.headers, self.trusted)
+        async with self._lock_subject_async(queue_key):
+            decision = await asyncio.to_thread(self.evaluate, peer, request.headers)
         if not decision.allowed:
             return self.deny(decision)
         response = await call_next(request)

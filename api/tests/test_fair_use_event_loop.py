@@ -12,10 +12,12 @@ cases below; only ``CF-Connecting-IP`` and an untrusted peer are exercised.
 """
 from __future__ import annotations
 
+import asyncio
 import socket
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -466,3 +468,70 @@ def test_concurrent_boundary_requests_do_not_consume_quota_for_rejected_call(tmp
     rows = dict(_rows(gate.store))
     assert len(rows) == 2
     assert all(count == 1 for count in rows.values()), rows
+
+
+def test_same_subject_stall_does_not_exhaust_executor_for_peer_requests(tmp_path):
+    """Same-subject waiters must queue asynchronously without starving peer or loopback requests."""
+    case = RejectCase(
+        name="executor_saturation",
+        tier=ANONYMOUS,
+        limits={
+            "anon_per_minute": 1000,
+            "anon_per_day": 1000,
+            "invalid_per_minute": 1000,
+            "free_per_minute": 1000,
+            "free_per_day": 1000,
+            "institution_per_minute": 1000,
+            "institution_per_day": 1000,
+        },
+        key=None,
+        peer=(ATTACKER, 50000),
+        headers={},
+        identity=ATTACKER,
+        prefixes=_prefixes("anon", ATTACKER),
+    )
+    gate = _gate(tmp_path, case)
+    entered = threading.Event()
+    release = threading.Event()
+    armed = _arm_hold(gate.store, case.prefixes, entered, release)
+    armed["on"] = True
+
+    app = _app(gate)
+    small_pool = ThreadPoolExecutor(max_workers=2)
+
+    @app.on_event("startup")
+    async def _set_small_executor():
+        asyncio.get_running_loop().set_default_executor(small_pool)
+
+    server, thread, port = _start_server(app)
+    attacker_headers = _forwarded(ATTACKER)
+    workers: list[threading.Thread] = []
+
+    def send_attacker():
+        with httpx.Client(timeout=5) as client:
+            client.get(f"http://127.0.0.1:{port}/api/v1/stats", headers=attacker_headers)
+
+    try:
+        first = threading.Thread(target=send_attacker)
+        first.start()
+        workers.append(first)
+        assert entered.wait(timeout=2), "first attacker request did not stall in bump"
+
+        # Flood 6 more concurrent requests from the same subject — more than max_workers=2.
+        for _ in range(6):
+            w = threading.Thread(target=send_attacker)
+            w.start()
+            workers.append(w)
+        time.sleep(0.1)
+
+        with httpx.Client(timeout=0.5) as client:
+            peer = client.get(f"http://127.0.0.1:{port}/api/v1/objects", headers=_forwarded(VICTIM))
+            loopback = client.get(f"http://127.0.0.1:{port}/api/v1/objects")
+        assert peer.status_code == 200
+        assert loopback.status_code == 200
+    finally:
+        release.set()
+        for w in workers:
+            w.join(timeout=5)
+        _stop_server(server, thread)
+        small_pool.shutdown(wait=True)
