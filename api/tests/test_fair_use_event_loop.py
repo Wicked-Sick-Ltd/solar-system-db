@@ -407,3 +407,62 @@ def test_allowed_bump_does_not_block_a_peer_catalogue_request(tmp_path, key: str
     response = box.get("response")
     assert response is not None and response.status_code == 200
     assert response.headers["X-PU-Key-Tier"] == tier
+
+
+def test_concurrent_boundary_requests_do_not_consume_quota_for_rejected_call(tmp_path):
+    """At daily limit 1, concurrent requests for one subject must allow one and leave counters at 1."""
+    case = RejectCase(
+        name="concurrent_day_boundary",
+        tier=ANONYMOUS,
+        limits={
+            "anon_per_minute": 1000,
+            "anon_per_day": 1,
+            "invalid_per_minute": 1000,
+            "free_per_minute": 1000,
+            "free_per_day": 1000,
+            "institution_per_minute": 1000,
+            "institution_per_day": 1000,
+        },
+        key=None,
+        peer=(ATTACKER, 50000),
+        headers={},
+        identity=ATTACKER,
+        prefixes=_prefixes("anon", ATTACKER),
+    )
+    gate = _gate(tmp_path, case)
+    first_in_bump = threading.Event()
+    release_bump = threading.Event()
+    original_bump = gate.store.bump
+    bump_calls = 0
+
+    def slow_first_bump(bucket: str, expires_at: int, now: int) -> int:
+        nonlocal bump_calls
+        bump_calls += 1
+        if bump_calls == 1:
+            first_in_bump.set()
+            release_bump.wait(timeout=5)
+        return original_bump(bucket, expires_at, now)
+
+    gate.store.bump = slow_first_bump
+    results: list[int] = []
+    lock = threading.Lock()
+
+    def worker():
+        decision = gate.evaluate(ATTACKER, {})
+        with lock:
+            results.append(200 if decision.allowed else 429)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    assert first_in_bump.wait(timeout=2)
+    t2.start()
+    time.sleep(0.05)
+    release_bump.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert sorted(results) == [200, 429]
+    rows = dict(_rows(gate.store))
+    assert len(rows) == 2
+    assert all(count == 1 for count in rows.values()), rows

@@ -32,7 +32,8 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -361,6 +362,27 @@ class FairUseGate:
         self.api_access_url = api_access_url
         self.trusted = trusted_proxy_set(trusted_proxies)
         self._clock = clock
+        self._subject_guard = threading.Lock()
+        self._subject_locks: dict[str, list] = {}
+
+    @contextmanager
+    def _lock_subject(self, subject: str) -> Iterator[None]:
+        with self._subject_guard:
+            entry = self._subject_locks.get(subject)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._subject_locks[subject] = entry
+            entry[1] += 1
+        lock = entry[0]
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+            with self._subject_guard:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    self._subject_locks.pop(subject, None)
 
     @classmethod
     def from_environ(cls) -> FairUseGate:
@@ -458,26 +480,28 @@ class FairUseGate:
         minute_bucket = f"m:{subject}:{now // 60}"
         day_bucket = f"d:{subject}:{day_index}"
 
-        # Reject already-exhausted buckets on a read before any SQLite write/commit.
-        if invalid and self.store.current(invalid_bucket, now) >= self.invalid_per_minute:
-            return Decision(tier=ANONYMOUS, allowed=False, retry_after=max(1, minute_expires - now))
-        if self.store.current(minute_bucket, now) >= per_minute:
-            return Decision(tier=tier, allowed=False, retry_after=max(1, minute_expires - now))
-        if self.store.current(day_bucket, now) >= per_day:
-            return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
-
-        if invalid:
-            count = self.store.bump(invalid_bucket, minute_expires, now)
-            if count > self.invalid_per_minute:
+        # Serialize check-and-consume per subject so concurrent requests cannot
+        # both pass read-only quota checks and consume quota for a rejected call.
+        with self._lock_subject(subject):
+            if invalid and self.store.current(invalid_bucket, now) >= self.invalid_per_minute:
                 return Decision(tier=ANONYMOUS, allowed=False, retry_after=max(1, minute_expires - now))
+            if self.store.current(minute_bucket, now) >= per_minute:
+                return Decision(tier=tier, allowed=False, retry_after=max(1, minute_expires - now))
+            if self.store.current(day_bucket, now) >= per_day:
+                return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
 
-        minute_count = self.store.bump(minute_bucket, minute_expires, now)
-        if minute_count > per_minute:
-            return Decision(tier=tier, allowed=False, retry_after=max(1, minute_expires - now))
-        day_count = self.store.bump(day_bucket, day_expires, now)
-        if day_count > per_day:
-            return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
-        return Decision(tier=tier, allowed=True)
+            if invalid:
+                count = self.store.bump(invalid_bucket, minute_expires, now)
+                if count > self.invalid_per_minute:
+                    return Decision(tier=ANONYMOUS, allowed=False, retry_after=max(1, minute_expires - now))
+
+            minute_count = self.store.bump(minute_bucket, minute_expires, now)
+            if minute_count > per_minute:
+                return Decision(tier=tier, allowed=False, retry_after=max(1, minute_expires - now))
+            day_count = self.store.bump(day_bucket, day_expires, now)
+            if day_count > per_day:
+                return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
+            return Decision(tier=tier, allowed=True)
 
     def headers_for(self, decision: Decision) -> dict[str, str]:
         headers = {
