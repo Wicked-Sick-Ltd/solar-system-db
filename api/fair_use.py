@@ -22,6 +22,7 @@ preflight and is not counted.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hmac
 import ipaddress
 import json
@@ -31,7 +32,9 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+import weakref
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -288,6 +291,14 @@ class KeyStore:
             return None
         return str(row[0]), str(row[1]), row[2]
 
+    def current(self, bucket: str, now: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT count FROM usage_buckets WHERE bucket = ? AND expires_at > ?",
+                (bucket, now),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def bump(self, bucket: str, expires_at: int, now: int) -> int:
         with self._lock:
             row = self._conn.execute(
@@ -352,6 +363,62 @@ class FairUseGate:
         self.api_access_url = api_access_url
         self.trusted = trusted_proxy_set(trusted_proxies)
         self._clock = clock
+        self._subject_guard = threading.Lock()
+        self._subject_locks: dict[str, list] = {}
+        self._async_subject_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, list]] = (
+            weakref.WeakKeyDictionary()
+        )
+
+    async def _run_serialized(self, subject: str, fn: Callable[[], Decision]) -> Decision:
+        loop = asyncio.get_running_loop()
+        locks = self._async_subject_locks.setdefault(loop, {})
+        entry = locks.get(subject)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            locks[subject] = entry
+        entry[1] += 1
+        acquired = False
+        worker_future: asyncio.Future[Decision] | None = None
+
+        def _release(_fut: asyncio.Future[Decision] | None = None) -> None:
+            entry[0].release()
+            entry[1] -= 1
+            if entry[1] == 0:
+                locks.pop(subject, None)
+
+        try:
+            await entry[0].acquire()
+            acquired = True
+            worker_future = loop.run_in_executor(None, fn)
+            worker_future.add_done_callback(_release)
+            return await asyncio.shield(worker_future)
+        except BaseException:
+            if not acquired:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    locks.pop(subject, None)
+            elif worker_future is None:
+                _release()
+            raise
+
+    @contextmanager
+    def _lock_subject(self, subject: str) -> Iterator[None]:
+        with self._subject_guard:
+            entry = self._subject_locks.get(subject)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._subject_locks[subject] = entry
+            entry[1] += 1
+        lock = entry[0]
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+            with self._subject_guard:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    self._subject_locks.pop(subject, None)
 
     @classmethod
     def from_environ(cls) -> FairUseGate:
@@ -422,8 +489,9 @@ class FairUseGate:
             return None
         return raw.strip()[:256]
 
-    def evaluate(self, peer_host: str | None, headers: Mapping[str, str]) -> Decision:
-        now = int(self._clock())
+    def _resolve_subject(
+        self, peer_host: str | None, headers: Mapping[str, str]
+    ) -> tuple[str, str, str, bool, bool]:
         presented = self.presented_key(headers)
         identity = client_address(peer_host, headers, self.trusted)
         tier = ANONYMOUS
@@ -438,26 +506,47 @@ class FairUseGate:
             else:
                 invalid = True
 
-        if tier == ANONYMOUS and presented is None and direct_loopback(peer_host, headers):
-            return Decision(tier=ANONYMOUS, allowed=True)
+        exempt_loopback = tier == ANONYMOUS and presented is None and direct_loopback(peer_host, headers)
+        return tier, subject, identity, invalid, exempt_loopback
 
-        if invalid:
-            expires = (now // 60 + 1) * 60
-            count = self.store.bump(f"invalid:{identity}:{now // 60}", expires, now)
-            if count > self.invalid_per_minute:
-                return Decision(tier=ANONYMOUS, allowed=False, retry_after=max(1, expires - now))
-
+    def _consume_quota(self, tier: str, subject: str, identity: str, invalid: bool) -> Decision:
+        now = int(self._clock())
         per_minute, per_day = self.limits[tier]
         minute_expires = (now // 60 + 1) * 60
         day_index = now // 86400
         day_expires = (day_index + 1) * 86400
-        minute_count = self.store.bump(f"m:{subject}:{now // 60}", minute_expires, now)
-        if minute_count > per_minute:
-            return Decision(tier=tier, allowed=False, retry_after=max(1, minute_expires - now))
-        day_count = self.store.bump(f"d:{subject}:{day_index}", day_expires, now)
-        if day_count > per_day:
-            return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
-        return Decision(tier=tier, allowed=True)
+        invalid_bucket = f"invalid:{identity}:{now // 60}"
+        minute_bucket = f"m:{subject}:{now // 60}"
+        day_bucket = f"d:{subject}:{day_index}"
+
+        # Serialize check-and-consume per subject so concurrent requests cannot
+        # both pass read-only quota checks and consume quota for a rejected call.
+        with self._lock_subject(subject):
+            if invalid and self.store.current(invalid_bucket, now) >= self.invalid_per_minute:
+                return Decision(tier=ANONYMOUS, allowed=False, retry_after=max(1, minute_expires - now))
+            if self.store.current(minute_bucket, now) >= per_minute:
+                return Decision(tier=tier, allowed=False, retry_after=max(1, minute_expires - now))
+            if self.store.current(day_bucket, now) >= per_day:
+                return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
+
+            if invalid:
+                count = self.store.bump(invalid_bucket, minute_expires, now)
+                if count > self.invalid_per_minute:
+                    return Decision(tier=ANONYMOUS, allowed=False, retry_after=max(1, minute_expires - now))
+
+            minute_count = self.store.bump(minute_bucket, minute_expires, now)
+            if minute_count > per_minute:
+                return Decision(tier=tier, allowed=False, retry_after=max(1, minute_expires - now))
+            day_count = self.store.bump(day_bucket, day_expires, now)
+            if day_count > per_day:
+                return Decision(tier=tier, allowed=False, retry_after=max(1, day_expires - now))
+            return Decision(tier=tier, allowed=True)
+
+    def evaluate(self, peer_host: str | None, headers: Mapping[str, str]) -> Decision:
+        tier, subject, identity, invalid, exempt_loopback = self._resolve_subject(peer_host, headers)
+        if exempt_loopback:
+            return Decision(tier=ANONYMOUS, allowed=True)
+        return self._consume_quota(tier, subject, identity, invalid)
 
     def headers_for(self, decision: Decision) -> dict[str, str]:
         headers = {
@@ -502,7 +591,19 @@ class FairUseGate:
         if request.method == "OPTIONS":
             return self.preflight()
         peer = request.client.host if request.client else None
-        decision = self.evaluate(peer, request.headers)
+        presented = self.presented_key(request.headers)
+        if presented is None and direct_loopback(peer, request.headers):
+            response = await call_next(request)
+            response.headers[TIER_HEADER] = ANONYMOUS
+            return response
+        if presented is None:
+            tier, subject, identity, invalid = ANONYMOUS, "ip:" + client_address(peer, request.headers, self.trusted), client_address(peer, request.headers, self.trusted), False
+        else:
+            tier, subject, identity, invalid, _ = await asyncio.to_thread(self._resolve_subject, peer, request.headers)
+        decision = await self._run_serialized(
+            subject,
+            lambda: self._consume_quota(tier, subject, identity, invalid),
+        )
         if not decision.allowed:
             return self.deny(decision)
         response = await call_next(request)
